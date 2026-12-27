@@ -15,6 +15,8 @@ lvs get stock --print plain
 lvs get stock --printed
 lvs get purchase CO180G-RG --print Floral --color red
 lvs get sale CO180G-RG --print Floral --color red
+lvs get pr CO180G-RG --csv > purchases.csv
+lvs get sl CO180G-RG --csv > sales.csv
 lvs apply --file purchase.csv --print Floral --color red
 lvs apply --file purchase.csv --approve
 ```
@@ -22,6 +24,8 @@ lvs apply --file purchase.csv --approve
 Stock listings sort by product ID, then design, then color. Remaining-stock
 previews sort by design, then color, then product ID. Print and color matching
 is case-insensitive; `--printed` excludes `plain` stock.
+Purchase (`pr`) and sale (`sl`) listings use a table by default. `--csv` exports
+the same filtered rows with a header and a `FINAL` totals row.
 
 The `apply` print/color flags filter previews only. `--approve` processes the
 entire CSV, including all its designs and colors. New purchased designs create

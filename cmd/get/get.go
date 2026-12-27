@@ -1,9 +1,13 @@
 package get
 
 import (
+	"encoding/csv"
+	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -186,21 +190,96 @@ func calculateTotal(sizes []int) int {
 
 // printStockRow prints a single row of stock data to the tabwriter
 func printStockRow(tabWriter *tabwriter.Writer, stock Stocks, product ProductStruct, colorName string, sizes []int, total int) {
-	fmt.Fprintf(tabWriter, "%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n",
-		product.ProductID,
-		stock.Invoice,
-		stock.Type,
-		colorName,
-		pkg.NormalizePrint(product.Print),
-		sizes[0], // XS
-		sizes[1], // S
-		sizes[2], // M
-		sizes[3], // L
-		sizes[4], // XL
-		sizes[5], // 2XL
-		sizes[6], // 3XL
-		sizes[7], // 4XL
-		total)
+	fmt.Fprintln(tabWriter, strings.Join(stockRowFields(stock, product, colorName, sizes, total), "\t"))
+}
+
+func stockRowFields(stock Stocks, product ProductStruct, colorName string, sizes []int, total int) []string {
+	row := []string{product.ProductID, stock.Invoice, stock.Type, colorName, pkg.NormalizePrint(product.Print)}
+	return appendStockQuantities(row, sizes, total)
+}
+
+func appendStockQuantities(row []string, sizes []int, total int) []string {
+	for _, quantity := range sizes {
+		row = append(row, strconv.Itoa(quantity))
+	}
+	return append(row, strconv.Itoa(total))
+}
+
+func runStockHistory(cmd *cobra.Command, args []string, showStock func(StockFilter, Stocks) bool) error {
+	month, _ := cmd.Flags().GetInt("month")
+	asCSV, _ := cmd.Flags().GetBool("csv")
+	color, _ := cmd.Flags().GetString("color")
+	design, _ := cmd.Flags().GetString("print")
+	printed, _ := cmd.Flags().GetBool("printed")
+	filter := StockFilter{ColorFlag: color, PrintFlag: design, Printed: printed}
+	if len(args) > 0 {
+		filter.ProductID = args[0]
+	}
+	filter.ShowAll = filter.ProductID == "" || filter.ProductID == "all"
+
+	inventoryDB, _, _, _, _, err := ConfigData(month)
+	if err != nil {
+		return fmt.Errorf("fetching config data: %w", err)
+	}
+	db := &pkg.JsLocalDB{InventoryFile: inventoryDB}
+	data, err := db.Stocks()
+	if err != nil {
+		return fmt.Errorf("fetching stock data: %w", err)
+	}
+	var stocks []Stocks
+	if err := json.Unmarshal(data, &stocks); err != nil {
+		return fmt.Errorf("unmarshalling stock data: %w", err)
+	}
+	return writeStockHistory(cmd.OutOrStdout(), stocks, filter, showStock, asCSV)
+}
+
+func writeStockHistory(output io.Writer, stocks []Stocks, filter StockFilter, showStock func(StockFilter, Stocks) bool, asCSV bool) error {
+	rows := [][]string{{"PRODUCTID", "INVOICE", "TYPE", "COLOR", "DESIGN", "XS", "S", "M", "L", "XL", "2X", "3X", "4X", "TOTAL"}}
+	var sizeTotals [8]int
+	var grandTotal int
+	for _, stock := range stocks {
+		if !showStock(filter, stock) {
+			continue
+		}
+		for _, product := range stock.Product {
+			if (!filter.ShowAll && product.ProductID != filter.ProductID) || !filter.shouldShowPrintedProduct(product) {
+				continue
+			}
+			for color, sizeArray := range product.Color {
+				if !filter.shouldShowColor(color) {
+					continue
+				}
+				sizes := prepareSizes(sizeArray)
+				total := calculateTotal(sizes)
+				rows = append(rows, stockRowFields(stock, product, color, sizes, total))
+				for i, quantity := range sizes {
+					sizeTotals[i] += quantity
+				}
+				grandTotal += total
+			}
+		}
+	}
+
+	if !asCSV {
+		rows = append(rows, []string{"----------", "-----", "-----", "-----", "--", "--", "--", "--", "--", "--", "--", "--", "--", "----"})
+	}
+	rows = append(rows, appendStockQuantities([]string{"FINAL", "", "", "", ""}, sizeTotals[:], grandTotal))
+	if asCSV {
+		if err := csv.NewWriter(output).WriteAll(rows); err != nil {
+			return fmt.Errorf("writing stock history CSV: %w", err)
+		}
+		return nil
+	}
+	writer := tabwriter.NewWriter(output, 0, 0, 2, ' ', 0)
+	for _, row := range rows {
+		if _, err := fmt.Fprintln(writer, strings.Join(row, "\t")); err != nil {
+			return fmt.Errorf("writing stock history table: %w", err)
+		}
+	}
+	if err := writer.Flush(); err != nil {
+		return fmt.Errorf("writing stock history table: %w", err)
+	}
+	return nil
 }
 
 type stockRow struct {
