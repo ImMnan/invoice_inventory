@@ -22,9 +22,11 @@ func (product *ProductSlice) addPurchase() (map[string]map[string][]int, []Purch
 						ProductID: prod.ProductID,
 						Print:     NormalizePrint(prod.Print),
 						Gen:       prod.Gen,
+						GST:       prod.GST,
 						Color:     make(map[string][]int),
 						Quantity:  prod.Quantity,
 						Total:     prod.Total,
+						Price:     prod.Price,
 					}},
 				}
 				for color, quantities := range prod.Color {

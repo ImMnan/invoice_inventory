@@ -41,6 +41,8 @@ func TestPurchaseCSVPrint(t *testing.T) {
 		{"design", "Type,Invoice,From,Product_Id,Date,Print,Gen,Color,XS,S,M,L,XL,2XL,3XL,4XL,Quantity", "purchase-invoice,1,vendor,TEE,today,Floral,Male,red,3,0,0,0,0,0,0,0,3", "Floral"},
 		{"blank", "Type,Invoice,From,Product_Id,Date,Gen,Color,XS,S,M,L,XL,2XL,3XL,4XL,Quantity,Print", "purchase-invoice,1,vendor,TEE,today,Male,red,3,0,0,0,0,0,0,0,3, ", "plain"},
 		{"print-first", "Print,Type,Invoice,From,Product_Id,Date,Gen,Color,XS,S,M,L,XL,2XL,3XL,4XL,Quantity", "Floral,purchase-invoice,1,vendor,TEE,today,Male,red,3,0,0,0,0,0,0,0,3", "Floral"},
+		{"bom-header", "\ufeffType,Invoice,from,Product_Id,Date,Gen,Color,XS,S,M,L,XL,2XL,3XL,4XL,Quantity", "purchase-invoice,10364,vendor,TEE,today,Male,red,3,0,0,0,0,0,0,0,3", "plain"},
+		{"price-and-gst", "Type,Invoice,from,Product_Id,Date,Price,Gst,Gen,Color,XS,S,M,L,XL,2XL,3XL,4XL,Quantity", "purchase-invoice,1281,Behariji,CO180G-RG,11/12/26,250,5,Male,red,3,0,0,0,0,0,0,0,3", "plain"},
 		{"proforma-no-print", "Type,Invoice,For,Product_Id,Date,Price,Gst,Gen,Color,XS,S,M,L,XL,2XL,3XL,4XL,Quantity", "proforma,1,customer,TEE,today,100,5,Male,red,3,0,0,0,0,0,0,0,3", "plain"},
 		{"proforma-design", "Type,Invoice,For,Product_Id,Date,Price,Gst,Print,Gen,Color,XS,S,M,L,XL,2XL,3XL,4XL,Quantity", "proforma,1,customer,TEE,today,100,5,Floral,Male,red,3,0,0,0,0,0,0,0,3", "Floral"},
 	} {
@@ -56,6 +58,9 @@ func TestPurchaseCSVPrint(t *testing.T) {
 			product := products[0].Product[0]
 			if product.Print != test.printName || product.Color["red"][0] != 3 {
 				t.Fatalf("unexpected purchase product: %+v", product)
+			}
+			if test.name == "price-and-gst" && (product.Price != 250 || product.GST != 5 || product.Total != 750) {
+				t.Fatalf("purchase price/gst/total not parsed: %+v", product)
 			}
 		})
 	}

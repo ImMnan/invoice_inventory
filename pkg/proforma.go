@@ -38,6 +38,7 @@ func (product *ProductSlice) addProforma() (map[string]map[string][]int, []Profo
 						Color:     make(map[string][]int),
 						Quantity:  prod.Quantity,
 						Total:     prod.Total,
+						Price:     prod.Price,
 					}},
 				}
 				for color, quantities := range prod.Color {

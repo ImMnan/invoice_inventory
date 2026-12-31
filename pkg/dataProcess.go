@@ -33,6 +33,7 @@ func (file *FileData) GetStockUpdate() (ProductSlice, error) {
 	}
 	headers := make(map[string]int)
 	for index, header := range dataValue[0] {
+		header = strings.TrimPrefix(strings.TrimSpace(header), "\ufeff")
 		headers[strings.ToLower(strings.TrimSpace(header))] = index
 	}
 	typeColumn, exists := headers["type"]
@@ -48,134 +49,115 @@ func (file *FileData) GetStockUpdate() (ProductSlice, error) {
 		if rowType != "proforma" && rowType != "purchase-invoice" {
 			return nil, fmt.Errorf("invalid row type %s at row %d", rowType, i+1)
 		}
-		columns := []string{"type", "invoice", "for", "product_id", "date", "price", "gst", "print", "gen", "color", "xs", "s", "m", "l", "xl", "2xl", "3xl", "4xl", "quantity"}
-		if rowType == "purchase-invoice" {
-			columns = []string{"type", "invoice", "from", "product_id", "date", "gen", "color", "xs", "s", "m", "l", "xl", "2xl", "3xl", "4xl", "quantity", "print"}
-		}
-		ordered := make([]string, len(columns))
-		for index, column := range columns {
+		field := func(column string) (string, error) {
 			position, exists := headers[column]
 			if !exists {
-				if column == "print" {
-					ordered[index] = "plain"
-					continue
-				}
+				return "", fmt.Errorf("missing csv column %q", column)
+			}
+			if position >= len(row) {
+				return "", fmt.Errorf("missing value for csv column %q at row %d", column, i+1)
+			}
+			return strings.TrimSpace(row[position]), nil
+		}
+
+		for _, column := range []string{"invoice", "product_id", "date", "gen", "color", "xs", "s", "m", "l", "xl", "2xl", "3xl", "4xl", "quantity"} {
+			if _, exists := headers[column]; !exists {
 				return nil, fmt.Errorf("missing csv column %q", column)
 			}
-			ordered[index] = strings.TrimSpace(row[position])
 		}
-		row = ordered
-		if row[0] == "proforma" { // Ensure we only process proforma rows
+		requiredPartyColumn := "from"
+		if rowType == "proforma" {
+			requiredPartyColumn = "for"
+		}
+		if _, exists := headers[requiredPartyColumn]; !exists {
+			return nil, fmt.Errorf("missing csv column %q", requiredPartyColumn)
+		}
 
-			if len(row) < 19 { // Ensure we have all required columns
-				continue
+		quantities := make([]int, 8)
+		for j, column := range []string{"xs", "s", "m", "l", "xl", "2xl", "3xl", "4xl"} {
+			value, err := field(column)
+			if err != nil {
+				return nil, err
 			}
-
-			// Parse size quantities
-			colorMap := make(map[string][]int)
-			quantities := make([]int, 8)
-
-			// Parse quantities for each size (columns 8-15)
-			for j := 0; j < 8; j++ {
-				if qty, err := strconv.Atoi(strings.TrimSpace(row[10+j])); err == nil {
-					quantities[j] = qty
+			if value != "" {
+				quantities[j], err = strconv.Atoi(value)
+				if err != nil {
+					return nil, fmt.Errorf("invalid %s value %q at row %d", column, value, i+1)
 				}
 			}
+		}
 
-			// Color is in column 9, use it as key for the map
-			color := strings.TrimSpace(row[9])
-			colorMap[color] = quantities
+		quantityValue, err := field("quantity")
+		if err != nil {
+			return nil, err
+		}
+		quantity, err := strconv.Atoi(quantityValue)
+		if err != nil {
+			return nil, fmt.Errorf("invalid quantity value %q at row %d", quantityValue, i+1)
+		}
+		if quantity == 0 {
+			for _, sizeQuantity := range quantities {
+				quantity += sizeQuantity
+			}
+		}
 
-			// Parse total (column 14)
-			//total := 0
-			//if totalStr := strings.TrimSpace(row[14]); totalStr != "" {
-			//	if t, err := strconv.Atoi(totalStr); err == nil {
-			//		total = t
-			//	}
-			//}
-			quantity := 0
-			if qtyStr := strings.TrimSpace(row[18]); qtyStr != "" {
-				if t, err := strconv.Atoi(qtyStr); err == nil {
-					quantity = t
+		priceInt, gstInt := 0, 0
+		if position, exists := headers["price"]; exists {
+			priceValue := strings.TrimSpace(row[position])
+			if priceValue != "" {
+				priceInt, err = strconv.Atoi(priceValue)
+				if err != nil {
+					return nil, fmt.Errorf("invalid price value %q at row %d", priceValue, i+1)
 				}
 			}
-			priceInt := 0
-			if p, err := strconv.Atoi(strings.TrimSpace(row[5])); err == nil {
-				priceInt = p
-			}
-			gstInt := 0
-			if g, err := strconv.Atoi(strings.TrimSpace(row[6])); err == nil {
-				gstInt = g
-			}
-			total := quantity * priceInt
-			productData = append(productData, TshirtStruct{
-				UUID:     uuid.New().String(),
-				Type:     strings.TrimSpace(row[0]),
-				Invoice:  strings.TrimSpace(row[1]),
-				For:      strings.TrimSpace(row[2]), // For field
-				Date:     strings.TrimSpace(row[4]),
-				IsPaid:   false, // Default to false for proforma
-				Rejected: false, // Default to false for proforma
-				Product: []ProductStruct{{
-					ProductID: strings.TrimSpace(row[3]), // Product_Id
-					Print:     NormalizePrint(row[7]),    // Print
-					Gen:       strings.TrimSpace(row[8]), // Gen
-					Price:     priceInt,
-					GST:       gstInt,
-					Color:     colorMap,
-					Total:     total,
-					Quantity:  quantity,
-				}},
-			})
-		} else if row[0] == "purchase-invoice" { // Ensure we only process purchase invoice rows
-
-			if len(row) < 17 { // Ensure we have all required columns
-				continue
-			}
-			// Parse size quantities
-			colorMap := make(map[string][]int)
-			quantities := make([]int, 8)
-			// Parse quantities for each size (columns 6-13)
-			for j := 0; j < 8; j++ {
-				if qty, err := strconv.Atoi(strings.TrimSpace(row[7+j])); err == nil {
-					quantities[j] = qty
+		}
+		if position, exists := headers["gst"]; exists {
+			gstValue := strings.TrimSpace(row[position])
+			if gstValue != "" {
+				gstInt, err = strconv.Atoi(gstValue)
+				if err != nil {
+					return nil, fmt.Errorf("invalid gst value %q at row %d", gstValue, i+1)
 				}
 			}
-			// Color is in column 5, use it as key for the map
-			color := strings.TrimSpace(row[6])
-			colorMap[color] = quantities
-			quantity := 0
-			if qtyStr := strings.TrimSpace(row[15]); qtyStr != "" {
-				if t, err := strconv.Atoi(qtyStr); err == nil {
-					quantity = t
-				}
-			}
+		}
 
-			priceInt := 0
-			if p, err := strconv.Atoi(strings.TrimSpace(row[6])); err == nil {
-				priceInt = p
-			}
+		printName := "plain"
+		if position, exists := headers["print"]; exists {
+			printName = NormalizePrint(row[position])
+		}
+		invoice, _ := field("invoice")
+		productID, _ := field("product_id")
+		date, _ := field("date")
+		gen, _ := field("gen")
+		color, _ := field("color")
+		party, _ := field(requiredPartyColumn)
 
-			total := quantity * priceInt
-			productData = append(productData, TshirtStruct{
-				UUID:    uuid.New().String(),
-				Type:    strings.TrimSpace(row[0]),
-				Invoice: strings.TrimSpace(row[1]),
-				Date:    strings.TrimSpace(row[4]), // Date
-				From:    strings.TrimSpace(row[2]), // Default vendor since it's not in CSV
-				Product: []ProductStruct{{
-					ProductID: strings.TrimSpace(row[3]), // Product_Id
-					Print:     NormalizePrint(row[16]),
-					Gen:       strings.TrimSpace(row[5]), // Gen
-					Color:     colorMap,
-					Total:     total,
-					Quantity:  quantity,
-				}},
-			})
-
+		entry := TshirtStruct{
+			UUID:     uuid.New().String(),
+			Type:     rowType,
+			Invoice:  invoice,
+			Date:     date,
+			IsPaid:   false,
+			Rejected: false,
+			Product: []ProductStruct{{
+				ProductID:   productID,
+				Name:        "",
+				Print:       printName,
+				Gen:         gen,
+				GST:         gstInt,
+				Color:       map[string][]int{color: quantities},
+				Total:       quantity * priceInt,
+				Price:       priceInt,
+				Description: "",
+				Quantity:    quantity,
+			}},
+		}
+		if rowType == "proforma" {
+			entry.For = party
 		} else {
-			return nil, fmt.Errorf("invalid row type %s at row %d", row[0], i)
+			entry.From = party
 		}
+		productData = append(productData, entry)
 	}
 	return productData, nil
 
