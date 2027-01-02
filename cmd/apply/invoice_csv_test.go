@@ -28,11 +28,13 @@ func TestApplyInvoiceCSVPostsResolvedVariantInvoice(t *testing.T) {
 		switch request.Method + " " + request.URL.Path {
 		case "GET /lvs-go/customers/":
 			_, _ = writer.Write([]byte(`[{"customer_id":"SK-OFFICE","name":"Office","address":"Bilimora"}]`))
+		case "GET /lvs-go/product/TEE":
+			_, _ = writer.Write([]byte(`{"product_id":"TEE","name":"T-shirt","stock_unit":{"canonical_unit":"piece"},"variant_dimensions":{"color":{"type":"string","required":true},"size":{"type":"string","required":true,"allowed_values":["m"]},"print":{"type":"string","required":false}}}`))
 		case "GET /lvs-go/stock/TEE":
 			if request.URL.Query().Get("color") != "" {
 				t.Error("stock lookup should fetch product variants without a lossy filter")
 			}
-			_, _ = writer.Write([]byte(`[{"product_id":"TEE","variants":[{"sku":"TEE-BLACK-M","attributes":{"color":"black","size":"m"},"quantity":{"value":"10","canonical_unit":"piece"},"pricing":{"currency":"INR","price":150,"cost":100}}]}]`))
+			_, _ = writer.Write([]byte(`[{"product_id":"TEE","variants":[{"sku":"TEE-BLACK-M-FLORAL","attributes":{"color":"black","size":"m","print":"Floral"},"quantity":{"value":"10","canonical_unit":"piece"},"pricing":{"currency":"INR","price":150,"cost":100}},{"sku":"TEE-BLACK-M-PLAIN","attributes":{"color":"black","size":"m","print":"plain"},"quantity":{"value":"10","canonical_unit":"piece"},"pricing":{"currency":"INR","price":150,"cost":100}}]}]`))
 		case "POST /lvs-go/invoices/INV-1":
 			postCount++
 			if err := json.NewDecoder(request.Body).Decode(&postedPayload); err != nil {
@@ -69,7 +71,7 @@ func TestApplyInvoiceCSVPostsResolvedVariantInvoice(t *testing.T) {
 		t.Fatalf("unexpected posted invoice: %+v", posted)
 	}
 	item := posted.Items[0]
-	if item.SKU != "TEE-BLACK-M" || item.Quantity.Value != "2" ||
+	if item.SKU != "TEE-BLACK-M-FLORAL" || item.Name != "T-shirt" || item.Quantity.Value != "2" ||
 		item.Attributes["print"] != "Floral" || item.Pricing.Total != "600" || item.TaxAmount != 30 {
 		t.Fatalf("unexpected invoice item: %+v", item)
 	}
@@ -101,6 +103,10 @@ func TestInvoiceCSVRejectsAmbiguousVariantInsteadOfGuessing(t *testing.T) {
 			_, _ = writer.Write([]byte(`[{"customer_id":"SK-OFFICE","name":"Office"}]`))
 			return
 		}
+		if request.URL.Path == "/lvs-go/product/TEE" {
+			_, _ = writer.Write([]byte(`{"product_id":"TEE","name":"T-shirt","stock_unit":{"canonical_unit":"piece"},"variant_dimensions":{"color":{"type":"string","required":true},"size":{"type":"string","required":true,"allowed_values":["m"]}}}`))
+			return
+		}
 		if request.URL.Path == "/lvs-go/stock/TEE" {
 			_, _ = writer.Write([]byte(`[{"product_id":"TEE","variants":[{"sku":"TEE-BLACK-M1","attributes":{"color":"black","size":"m"}},{"sku":"TEE-BLACK-M2","attributes":{"color":"black","size":"m"}}]}]`))
 			return
@@ -112,6 +118,59 @@ func TestInvoiceCSVRejectsAmbiguousVariantInsteadOfGuessing(t *testing.T) {
 	handled, err := applyInvoiceCSVAPI(&bytes.Buffer{}, csvPath, false, false)
 	if !handled || err == nil || !strings.Contains(err.Error(), "multiple SKUs") {
 		t.Fatalf("expected ambiguous SKU error, handled=%v err=%v", handled, err)
+	}
+}
+
+func TestPurchaseCSVAllowsNewSKUAndValidatesProductDimensions(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/lvs-go/customers/":
+			_, _ = writer.Write([]byte(`[{"customer_id":"SUPPLIER","name":"Supplier"}]`))
+		case "/lvs-go/product/TEE":
+			_, _ = writer.Write([]byte(`{"product_id":"TEE","name":"T-shirt","stock_unit":{"canonical_unit":"piece"},"variant_dimensions":{"color":{"type":"string","required":true},"size":{"type":"string","required":true,"allowed_values":["m","l"]},"print":{"type":"string","required":false}},"variants":[]}`))
+		case "/lvs-go/stock/TEE":
+			_, _ = writer.Write([]byte(`[]`))
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+	client, err := pkg.NewAPIClient(server.URL+"/lvs-go", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	csvData := "Type,Invoice,For,Product_Id,SKU,Currency,Price,Gst,Print,Color,Size,Quantity\n" +
+		"purchase-invoice,INV-1,SUPPLIER,TEE,TEE-BLUE-L-PLAIN,INR,150,5,plain,blue,l,10\n"
+	rows, _, err := parseInvoiceCSV(strings.NewReader(csvData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoices, err := buildInvoicesFromCSV(context.Background(), client, rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := invoices[0].Items[0]
+	if item.SKU != "TEE-BLUE-L-PLAIN" || item.Name != "T-shirt" ||
+		item.Attributes["print"] != "plain" || item.Attributes["size"] != "l" ||
+		item.Quantity.CanonicalUnit != "piece" || item.Pricing.Currency != "INR" {
+		t.Fatalf("unexpected new SKU item: %+v", item)
+	}
+	rows[0].quantities = map[string]int{"xl": 10}
+	if _, err := buildInvoicesFromCSV(context.Background(), client, rows); err == nil || !strings.Contains(err.Error(), "invalid size") {
+		t.Fatalf("expected invalid size error, got %v", err)
+	}
+	rows[0].invoiceType = "proforma"
+	if _, err := buildInvoicesFromCSV(context.Background(), client, rows); err == nil || !strings.Contains(err.Error(), "not found in stock") {
+		t.Fatalf("expected missing stock error for sale, got %v", err)
+	}
+}
+
+func TestInvoiceCSVRejectsSingleSKUForMultipleSizes(t *testing.T) {
+	csvData := "Type,Invoice,For,Product_Id,SKU,Price,Color,M,L\n" +
+		"purchase-invoice,INV-1,SUPPLIER,TEE,TEE-BLUE,150,blue,1,1\n"
+	_, _, err := parseInvoiceCSV(strings.NewReader(csvData))
+	if err == nil || !strings.Contains(err.Error(), "single size") {
+		t.Fatalf("expected single-size SKU error, got %v", err)
 	}
 }
 

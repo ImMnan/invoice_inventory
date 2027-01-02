@@ -129,6 +129,18 @@ func (client *APIClient) GetStock(ctx context.Context, productID string, filters
 	return response, nil
 }
 
+func (client *APIClient) GetProducts(ctx context.Context, productID string) ([]ProductCatalogItem, error) {
+	endpoint := "product/"
+	if productID != "" && productID != "all" {
+		endpoint += url.PathEscape(productID)
+	}
+	var response []ProductCatalogItem
+	if err := client.GetList(ctx, endpoint, nil, &response); err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
 func (client *APIClient) GetMovements(ctx context.Context, direction, key string, filters url.Values) ([]Movement, error) {
 	if direction != "in" && direction != "out" {
 		return nil, fmt.Errorf("movement direction must be in or out")

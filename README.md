@@ -100,6 +100,12 @@ lvs apply --file invoice.csv
 lvs apply --file invoice.csv --approve
 ```
 
-CSV invoice conversion resolves customers and stock variants using API reads.
-Each invoice line must resolve to one unambiguous stock SKU; ambiguous or
-missing variants are rejected rather than guessed.
+CSV invoice conversion reads customers, products, and stock from the API.
+Columns matching product dimension names provide variant attributes. Without
+an `SKU` column value, the attributes must resolve to one unambiguous stock
+SKU. Purchases may instead provide a new `SKU`; sales require an existing
+stock SKU. When specifying a SKU, use one size per row. An optional `Currency`
+column supplies the currency, otherwise it is taken from the matching stock
+variant when available; without either, the currency is omitted. For a
+single-size row, use either a size quantity column (such as `L`) or `Size`
+and `Quantity`.

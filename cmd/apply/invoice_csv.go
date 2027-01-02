@@ -17,8 +17,10 @@ import (
 
 type invoiceCSVRow struct {
 	invoiceID, invoiceType, customerID, productID, date, print, color string
+	sku, currency                                                     string
 	price, gst                                                        int
 	quantities                                                        map[string]int
+	fields                                                            map[string]string
 	row                                                               int
 }
 
@@ -139,12 +141,26 @@ func parseInvoiceCSV(input io.Reader) ([]invoiceCSVRow, bool, error) {
 			if err != nil || quantity <= 0 {
 				return nil, true, fmt.Errorf("positive quantity is required at row %d", rowNumber)
 			}
-			quantities[""] = quantity
+			quantities[strings.ToLower(get(record, "size"))] = quantity
+		} else if size := get(record, "size"); size != "" {
+			for columnSize := range quantities {
+				if !strings.EqualFold(size, columnSize) {
+					return nil, true, fmt.Errorf("row %d: size conflicts with size quantity columns", rowNumber)
+				}
+			}
+		}
+		if get(record, "sku") != "" && len(quantities) > 1 {
+			return nil, true, fmt.Errorf("row %d: SKU requires a single size per row", rowNumber)
+		}
+		fields := make(map[string]string, len(headers))
+		for name := range headers {
+			fields[name] = get(record, name)
 		}
 		parsed = append(parsed, invoiceCSVRow{
 			invoiceID: invoiceID, invoiceType: rowType, customerID: customerID,
 			productID: productID, date: get(record, "date"), print: get(record, "print"),
 			color: get(record, "color"), price: price, gst: gst, quantities: quantities,
+			sku: get(record, "sku"), currency: get(record, "currency"), fields: fields,
 			row: rowNumber,
 		})
 	}
@@ -161,6 +177,7 @@ func buildInvoicesFromCSV(ctx context.Context, client *pkg.APIClient, rows []inv
 	groups := make(map[string]*groupedInvoice)
 	orderedIDs := make([]string, 0)
 	stockCache := make(map[string][]pkg.StockProduct)
+	productCache := make(map[string]pkg.ProductCatalogItem)
 	customerCache := make(map[string]pkg.InvoiceParty)
 
 	for _, row := range rows {
@@ -189,6 +206,18 @@ func buildInvoicesFromCSV(ctx context.Context, client *pkg.APIClient, rows []inv
 		} else if group.invoice.Type != typeName || group.invoice.For.ID != row.customerID {
 			return nil, fmt.Errorf("invoice %q has conflicting type or customer at row %d", row.invoiceID, row.row)
 		}
+		product, ok := productCache[row.productID]
+		if !ok {
+			products, err := client.GetProducts(ctx, row.productID)
+			if err != nil {
+				return nil, fmt.Errorf("row %d: fetch product %s: %w", row.row, row.productID, err)
+			}
+			if len(products) != 1 || !strings.EqualFold(products[0].ProductID, row.productID) {
+				return nil, fmt.Errorf("row %d: product %q resolved to %d matching records", row.row, row.productID, len(products))
+			}
+			product = products[0]
+			productCache[row.productID] = product
+		}
 		productStock, ok := stockCache[row.productID]
 		if !ok {
 			var err error
@@ -199,28 +228,91 @@ func buildInvoicesFromCSV(ctx context.Context, client *pkg.APIClient, rows []inv
 			stockCache[row.productID] = productStock
 		}
 		for size, quantity := range row.quantities {
-			variant, err := resolveCSVVariant(productStock, row.color, size)
-			if err != nil {
-				return nil, fmt.Errorf("row %d: %w", row.row, err)
+			attributes := make(map[string]interface{})
+			for name := range product.VariantDimensions {
+				if name != "size" && row.fields[name] != "" {
+					attributes[name] = row.fields[name]
+				}
+				for _, name := range []string{"color", "print"} {
+					if row.fields[name] != "" {
+						attributes[name] = row.fields[name]
+					}
+				}
 			}
-			total := row.price * quantity
-			group.invoice.Items = append(group.invoice.Items, pkg.InvoiceLine{
-				ProductID: row.productID,
-				SKU:       variant.SKU,
-				Name:      row.productID,
-				Attributes: func() map[string]interface{} {
-					attributes := make(map[string]interface{}, len(variant.Attributes)+1)
-					for key, value := range variant.Attributes {
+			if size != "" {
+				attributes["size"] = size
+			}
+			var variant pkg.StockVariant
+			if row.sku == "" {
+				var err error
+				variant, err = resolveCSVVariant(productStock, attributes)
+				if err != nil {
+					return nil, fmt.Errorf("row %d: %w", row.row, err)
+				}
+				for key, value := range variant.Attributes {
+					if _, exists := attributes[key]; !exists {
 						attributes[key] = value
 					}
-					if row.print != "" {
-						attributes["print"] = row.print
+				}
+			} else {
+				variant.SKU = row.sku
+				found := false
+				for _, stock := range productStock {
+					for _, existing := range stock.Variants {
+						if strings.EqualFold(existing.SKU, row.sku) {
+							variant = existing
+							found = true
+							for name, value := range existing.Attributes {
+								if actual, exists := attributes[name]; exists &&
+									!strings.EqualFold(strings.TrimSpace(fmt.Sprint(actual)), strings.TrimSpace(fmt.Sprint(value))) {
+									return nil, fmt.Errorf("row %d: SKU %q has conflicting stock attribute %s", row.row, row.sku, name)
+								}
+								if _, exists := attributes[name]; !exists {
+									attributes[name] = value
+								}
+							}
+						}
 					}
-					return attributes
-				}(),
-				Quantity: pkg.Quantity{Value: pkg.Decimal(strconv.Itoa(quantity)), CanonicalUnit: variant.Quantity.CanonicalUnit},
+				}
+				if !found && row.invoiceType != "purchase-invoice" {
+					return nil, fmt.Errorf("row %d: SKU %q not found in stock for sale", row.row, row.sku)
+				}
+			}
+			for name := range attributes {
+				if _, exists := product.VariantDimensions[name]; !exists {
+					return nil, fmt.Errorf("row %d: product %q has no %q dimension", row.row, row.productID, name)
+				}
+			}
+			if err := pkg.ValidateVariant(product, pkg.ProductVariant{SKU: variant.SKU, Attributes: attributes}); err != nil {
+				return nil, fmt.Errorf("row %d: %w", row.row, err)
+			}
+			if strings.TrimSpace(product.StockUnit.CanonicalUnit) == "" {
+				return nil, fmt.Errorf("row %d: product %q has no canonical stock unit", row.row, row.productID)
+			}
+			for _, catalogVariant := range product.Variants {
+				if !strings.EqualFold(catalogVariant.SKU, variant.SKU) {
+					continue
+				}
+				for name, value := range attributes {
+					if fixed, exists := catalogVariant.Attributes[name]; exists &&
+						!strings.EqualFold(strings.TrimSpace(fmt.Sprint(value)), strings.TrimSpace(fmt.Sprint(fixed))) {
+						return nil, fmt.Errorf("row %d: SKU %q has conflicting %s", row.row, variant.SKU, name)
+					}
+				}
+			}
+			total := row.price * quantity
+			currency := row.currency
+			if currency == "" {
+				currency = variant.Pricing.Currency
+			}
+			group.invoice.Items = append(group.invoice.Items, pkg.InvoiceLine{
+				ProductID:  row.productID,
+				SKU:        variant.SKU,
+				Name:       product.Name,
+				Attributes: attributes,
+				Quantity:   pkg.Quantity{Value: pkg.Decimal(strconv.Itoa(quantity)), CanonicalUnit: product.StockUnit.CanonicalUnit},
 				Pricing: pkg.InvoicePricing{
-					Currency: variant.Pricing.Currency,
+					Currency: currency,
 					Price:    jsonNumber(row.price),
 					Total:    jsonNumber(total),
 				},
@@ -266,17 +358,21 @@ func resolveInvoiceParty(ctx context.Context, client *pkg.APIClient, key string,
 	return party, nil
 }
 
-func resolveCSVVariant(products []pkg.StockProduct, color, size string) (pkg.StockVariant, error) {
+func resolveCSVVariant(products []pkg.StockProduct, attributes map[string]interface{}) (pkg.StockVariant, error) {
 	var candidates []pkg.StockVariant
 	for _, product := range products {
 		for _, variant := range product.Variants {
-			if !strings.EqualFold(strings.TrimSpace(fmt.Sprint(variant.Attributes["color"])), strings.TrimSpace(color)) {
-				continue
+			matches := true
+			for name, value := range attributes {
+				actual, exists := variant.Attributes[name]
+				if !exists || !strings.EqualFold(strings.TrimSpace(fmt.Sprint(actual)), strings.TrimSpace(fmt.Sprint(value))) {
+					matches = false
+					break
+				}
 			}
-			if size != "" && !strings.EqualFold(strings.TrimSpace(fmt.Sprint(variant.Attributes["size"])), size) {
-				continue
+			if matches {
+				candidates = append(candidates, variant)
 			}
-			candidates = append(candidates, variant)
 		}
 	}
 	if len(candidates) == 1 {
@@ -288,9 +384,9 @@ func resolveCSVVariant(products []pkg.StockProduct, color, size string) (pkg.Sto
 	}
 	sort.Strings(skus)
 	if len(candidates) == 0 {
-		return pkg.StockVariant{}, fmt.Errorf("no stock SKU matches color %q and size %q", color, size)
+		return pkg.StockVariant{}, fmt.Errorf("no stock SKU matches attributes %v; specify SKU for a new purchase variant", attributes)
 	}
-	return pkg.StockVariant{}, fmt.Errorf("color %q and size %q match multiple SKUs: %s", color, size, strings.Join(skus, ", "))
+	return pkg.StockVariant{}, fmt.Errorf("attributes %v match multiple SKUs: %s", attributes, strings.Join(skus, ", "))
 }
 
 func jsonNumber(value int) json.Number {
