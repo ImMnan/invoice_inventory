@@ -1,10 +1,13 @@
 package get
 
 import (
+	"context"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 
@@ -21,6 +24,8 @@ type TransactionFilter struct {
 type transactionOptions struct {
 	Filter     TransactionFilter
 	Month      int
+	Account    string
+	Period     string
 	CSV        bool
 	ShowLabels bool
 	Output     string
@@ -31,16 +36,22 @@ var transactionCmd = TransactionCommand()
 func TransactionCommand() *cobra.Command {
 	var options transactionOptions
 	cmd := &cobra.Command{
-		Use:     "transaction [invoice_id]",
+		Use:     "transactions [account] [month]",
 		Short:   "Get transactions for the organization",
 		Aliases: []string{"transactions", "txn"},
 		Long:    "Fetch transactions for the configured month, optionally filtered by invoice, label, and recipient.",
-		Args:    cobra.MaximumNArgs(1),
+		Args:    cobra.MaximumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			options.Filter.InvoiceID = ""
 			if len(args) > 0 {
-				options.Filter.InvoiceID = args[0]
+				options.Account = args[0]
 			}
+			if len(args) > 1 {
+				options.Period = args[1]
+			}
+			if options.Period == "" && options.Month > 0 {
+				options.Period = strconv.Itoa(options.Month)
+			}
+			options.Filter.InvoiceID, _ = cmd.Flags().GetString("invoice-id")
 			return printTransactions(cmd.OutOrStdout(), options)
 		},
 	}
@@ -50,6 +61,9 @@ func TransactionCommand() *cobra.Command {
 	cmd.Flags().StringVarP(&options.Filter.For, "for", "f", "", "Filter transactions by 'for' field")
 	cmd.Flags().BoolVar(&options.ShowLabels, "show-labels", false, "Show a label column for matching transactions")
 	cmd.Flags().IntVarP(&options.Month, "month", "m", 0, "Month to fetch transactions for (default is current month)")
+	cmd.Flags().StringVar(&options.Period, "period", "", "API period path (for example nov2026 or 202612)")
+	cmd.Flags().StringVar(&options.Account, "account", "", "Account name (for example hdfc or hdfc-od)")
+	cmd.Flags().String("invoice-id", "", "Filter transactions by invoice ID")
 	return cmd
 }
 
@@ -61,23 +75,30 @@ func printTransactions(output io.Writer, options transactionOptions) error {
 	if options.Month < 0 || options.Month > 13 {
 		return fmt.Errorf("month must be between 0 and 13 (0: current, 1-12: calendar month, 13: test)")
 	}
-	_, _, _, _, transactionDB, err := ConfigData(options.Month)
+	if options.Output != "" && options.Output != "wide" {
+		return fmt.Errorf("unsupported output %q: use -o wide or omit --output", options.Output)
+	}
+	query := make(url.Values)
+	if len(options.Filter.Label) > 0 {
+		query.Set("label", strings.Join(options.Filter.Label, ","))
+	}
+	if options.Filter.For != "" {
+		query.Set("for", options.Filter.For)
+	}
+	client, err := pkg.DefaultAPIClient()
 	if err != nil {
-		return fmt.Errorf("fetching config data: %w", err)
+		return err
 	}
-	if transactionDB == "" {
-		return fmt.Errorf("transactionData is not configured for month %d", options.Month)
-	}
-	db := &pkg.JsLocalDB{TransactionFile: transactionDB}
-	data, err := db.Transactions()
+	transactions, err := client.GetTransactions(context.Background(), options.Account, options.Period, query)
 	if err != nil {
 		return fmt.Errorf("fetching transaction data: %w", err)
 	}
-
-	var transactions []pkg.Transactions
-	if err := json.Unmarshal(data, &transactions); err != nil {
-		return fmt.Errorf("unmarshalling transaction data: %w", err)
-	}
+	sort.SliceStable(transactions, func(i, j int) bool {
+		if transactions[i].Date != transactions[j].Date {
+			return transactions[i].Date < transactions[j].Date
+		}
+		return transactions[i].Id < transactions[j].Id
+	})
 	return writeTransactions(output, transactions, options)
 }
 

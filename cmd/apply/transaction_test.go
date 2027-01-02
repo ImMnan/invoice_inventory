@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -17,20 +19,38 @@ import (
 
 func TestApplyTransactionCommand(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("HOME", dir)
 	t.Chdir(dir)
-	current := filepath.Join(dir, "current.json")
-	october := filepath.Join(dir, "october.json")
 	csvPath := filepath.Join(dir, "arbitrary-name.csv")
 	statement := "\n Date , Narration , Value Dat , Debit Amount , Credit Amount , Chq/Ref Number , Closing Balance \n" +
 		"01/10/26,UPI-PAYMENT,01/10/26,0,10.25,00000000123,110.25\n"
 	if err := os.WriteFile(csvPath, []byte(statement), 0600); err != nil {
 		t.Fatal(err)
 	}
-	config := "data:\n  transactionData: " + strconv.Quote(current) + "\ndataOct:\n  transactionData: " + strconv.Quote(october) + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "lvsConfig.yaml"), []byte(config), 0600); err != nil {
-		t.Fatal(err)
-	}
+	posted := []pkg.Transactions{}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != "/lvs-go/transactions/hdfc" {
+			http.NotFound(writer, request)
+			return
+		}
+		switch request.Method {
+		case http.MethodGet:
+			_ = json.NewEncoder(writer).Encode(posted)
+		case http.MethodPost:
+			var transaction pkg.Transactions
+			if err := json.NewDecoder(request.Body).Decode(&transaction); err != nil {
+				t.Error(err)
+				http.Error(writer, err.Error(), http.StatusBadRequest)
+				return
+			}
+			posted = append(posted, transaction)
+			writer.WriteHeader(http.StatusCreated)
+		default:
+			http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+	t.Setenv(pkg.APIBaseURLEnv, server.URL+"/lvs-go")
+
 	run := func(args ...string) (string, error) {
 		t.Helper()
 		cmd := ApplyCommand()
@@ -42,33 +62,13 @@ func TestApplyTransactionCommand(t *testing.T) {
 		return output.String(), err
 	}
 	output, err := run()
-	if err != nil || !strings.Contains(output, "Preview only") || !strings.Contains(output, current) {
+	if err != nil || !strings.Contains(output, "Preview only") || !strings.Contains(output, "API account: hdfc") {
 		t.Fatalf("preview = %s, %v", output, err)
 	}
-	if _, err := os.Stat(current); !os.IsNotExist(err) {
-		t.Fatal("preview created destination")
+	if len(posted) != 0 {
+		t.Fatal("preview created a transaction")
 	}
-	output, err = run("--approve")
-	if err != nil || !strings.Contains(output, "Applied 1 new") {
-		t.Fatalf("apply = %s, %v", output, err)
-	}
-	before, err := os.ReadFile(current)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var transactions []pkg.Transactions
-	if err := json.Unmarshal(before, &transactions); err != nil || len(transactions) != 1 || transactions[0].Credit.String() != "10.25" {
-		t.Fatalf("incorrect saved data: %s, %v", before, err)
-	}
-	output, err = run("--approve", "-m", "0")
-	if err != nil || !strings.Contains(output, "Applied 0 new") {
-		t.Fatalf("repeat = %s, %v", output, err)
-	}
-	after, _ := os.ReadFile(current)
-	if !bytes.Equal(before, after) {
-		t.Fatal("repeat import changed file")
-	}
-	output, err = run("--csv", "-m", "10")
+	output, err = run("--csv")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,11 +76,19 @@ func TestApplyTransactionCommand(t *testing.T) {
 	if err != nil || len(previewRows) != 2 || previewRows[1][5] != "10.25" {
 		t.Fatalf("CSV preview: %s, %v", output, err)
 	}
-	if _, err := run("--approve", "-m", "10"); err != nil {
-		t.Fatal(err)
+	output, err = run("--approve")
+	if err != nil || !strings.Contains(output, "Posted 1 new") {
+		t.Fatalf("apply = %s, %v", output, err)
 	}
-	if _, err := os.Stat(october); err != nil {
-		t.Fatal("explicit -m did not select monthly destination:", err)
+	if len(posted) != 1 || posted[0].Credit.String() != "10.25" {
+		t.Fatalf("incorrect posted transaction: %+v", posted)
+	}
+	output, err = run("--approve", "-m", "0")
+	if err != nil || !strings.Contains(output, "Posted 0 new") {
+		t.Fatalf("repeat = %s, %v", output, err)
+	}
+	if len(posted) != 1 {
+		t.Fatalf("repeat import posted duplicate: %+v", posted)
 	}
 	for _, test := range []struct {
 		args []string
@@ -88,7 +96,6 @@ func TestApplyTransactionCommand(t *testing.T) {
 	}{
 		{[]string{"-m", "-1"}, "month must be"},
 		{[]string{"-m", "14"}, "month must be"},
-		{[]string{"-m", "9"}, "transactionData is not configured"},
 		{[]string{"--color", "red"}, "only supported for stock"},
 		{[]string{"--print", "plain"}, "only supported for stock"},
 	} {
@@ -103,9 +110,8 @@ func TestApplyTransactionCommand(t *testing.T) {
 	if _, err := run("--approve"); err == nil {
 		t.Fatal("malformed statement should fail")
 	}
-	after, _ = os.ReadFile(current)
-	if !bytes.Equal(before, after) {
-		t.Fatal("malformed statement changed file")
+	if len(posted) != 1 {
+		t.Fatal("malformed statement posted a transaction")
 	}
 }
 

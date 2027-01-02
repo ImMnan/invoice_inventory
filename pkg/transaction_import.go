@@ -197,6 +197,7 @@ func PlanTransactionImport(path string, incoming []BankTransaction) (*Transactio
 	if len(incoming) == 0 {
 		return nil, fmt.Errorf("no transactions to import")
 	}
+
 	plan := &TransactionImport{Path: path, mode: 0600}
 	info, err := os.Lstat(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -307,6 +308,68 @@ func PlanTransactionImport(path string, incoming []BankTransaction) (*Transactio
 		}
 		usedIDs[txn.Id] = true
 		plan.New = append(plan.New, txn)
+	}
+	return plan, nil
+}
+
+func PlanRemoteTransactionImport(existing []Transactions, incoming []BankTransaction) (*TransactionImport, error) {
+	if len(incoming) == 0 {
+		return nil, fmt.Errorf("no transactions to import")
+	}
+	plan := &TransactionImport{Path: "API"}
+	usedIDs := make(map[string]bool, len(existing))
+	occurrences := make(map[string]int, len(existing))
+	for _, transaction := range existing {
+		if strings.TrimSpace(transaction.Id) == "" || usedIDs[transaction.Id] {
+			return nil, fmt.Errorf("existing transactions have a blank or duplicate ID %q", transaction.Id)
+		}
+		usedIDs[transaction.Id] = true
+		occurrences[transactionFingerprint(transaction)]++
+	}
+
+	start := 0
+	for length := min(len(existing), len(incoming)); length > 0; length-- {
+		matches := true
+		for offset := 0; offset < length; offset++ {
+			if !matchesBankTransaction(existing[len(existing)-length+offset], incoming[offset]) {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			start = length
+			break
+		}
+	}
+	if start == 0 && len(existing) > 0 {
+		for _, row := range incoming {
+			for _, transaction := range existing {
+				if transactionFingerprint(transaction) == transactionFingerprint(row.Transactions) {
+					return nil, fmt.Errorf("transaction overlap is not contiguous; cannot safely append")
+				}
+			}
+		}
+		if err := checkTransactionContinuity(existing[len(existing)-1], incoming[0].Transactions); err != nil {
+			return nil, fmt.Errorf("no matching overlap: %w; provide an overlapping statement", err)
+		}
+	}
+	plan.Skipped = start
+	for _, row := range incoming[start:] {
+		key := transactionFingerprint(row.Transactions)
+		transaction := row.Transactions
+		transaction.Id = row.Reference
+		hash := sha256.Sum256([]byte(row.Reference + "\x00" + key + "\x00" + strconv.Itoa(occurrences[key])))
+		occurrences[key]++
+		if zeroReference(row.Reference) {
+			transaction.Id = fmt.Sprintf("%015d", binary.BigEndian.Uint64(hash[:8])%999999999999999+1)
+		} else if usedIDs[transaction.Id] {
+			transaction.Id += fmt.Sprintf("-%x", hash[:8])
+		}
+		if transaction.Id == "" || usedIDs[transaction.Id] {
+			return nil, fmt.Errorf("generated transaction ID collision at CSV row %d: %q", row.Row, transaction.Id)
+		}
+		usedIDs[transaction.Id] = true
+		plan.New = append(plan.New, transaction)
 	}
 	return plan, nil
 }

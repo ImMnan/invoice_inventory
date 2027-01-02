@@ -1,116 +1,72 @@
 package update
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
-	"os"
+	"strings"
 
-	"github.com/immnan/invoice_invoice/cmd/get"
 	"github.com/immnan/invoice_invoice/pkg"
 	"github.com/spf13/cobra"
 )
 
-// stockCmd represents the stock command
 var invoiceCmd = &cobra.Command{
 	Use:     "invoice <invoice_id> [invoice_id ...]",
-	Short:   "Update invoice details for one or more invoices",
+	Short:   "Update invoice payment information through the API",
 	Aliases: []string{"invoices", "inv"},
-	Long:    `Updates invoice information for the given invoice ID(s). Accepts one or more IDs separated by spaces, e.g. 'lvs update invoices 123 145 526'`,
-	Args:    cobra.ArbitraryArgs,
-	Run: func(cmd *cobra.Command, args []string) {
+	Args:    cobra.MinimumNArgs(1),
+	RunE: func(cmd *cobra.Command, args []string) error {
 		month, _ := cmd.Flags().GetInt("month")
 		pay, _ := cmd.Flags().GetInt("pay")
 		paid, _ := cmd.Flags().GetBool("paid")
-		updateInvoiceById(args, month, pay, paid)
-
+		return updateInvoiceById(args, month, pay, paid)
 	},
 }
 
 func init() {
 	UpdateCmd.AddCommand(invoiceCmd)
-	invoiceCmd.Flags().IntP("month", "m", 0, "Month to fetch invoices for (default is current month)")
+	invoiceCmd.Flags().IntP("month", "m", 0, "Reserved for compatibility; invoices are served by the API")
 	invoiceCmd.Flags().IntP("pay", "p", 0, "Update payment received for the invoice")
 	invoiceCmd.Flags().Bool("paid", false, "Confirm all payment received")
 }
 
-func updateInvoiceById(invoices []string, month, pay int, paid bool) {
-	if len(invoices) == 0 {
-		fmt.Println("Error: at least one invoice ID is required")
-		return
-	}
+func updateInvoiceById(invoiceIDs []string, month, pay int, paid bool) error {
 	if paid && pay != 0 {
-		fmt.Println("Error: --pay and --paid cannot be used together")
-		return
+		return fmt.Errorf("--pay and --paid cannot be used together")
 	}
 	if !paid && pay == 0 {
-		fmt.Println("Error: provide either --pay or --paid")
-		return
+		return fmt.Errorf("provide either --pay or --paid")
 	}
-	if pay != 0 && len(invoices) != 1 {
-		fmt.Println("Error: --pay can only be used with one invoice ID")
-		return
+	if pay != 0 && len(invoiceIDs) != 1 {
+		return fmt.Errorf("--pay can only be used with one invoice ID")
 	}
 	if month < 0 || month > 13 {
-		fmt.Println("Error: month must be between 0 and 13")
-		return
+		return fmt.Errorf("month must be between 0 and 13")
 	}
-
-	_, _, invoiceDB, _, _, err := get.ConfigData(month)
+	client, err := pkg.DefaultAPIClient()
 	if err != nil {
-		fmt.Println("Error fetching config data:", err)
-		return
+		return err
 	}
-	existData := &pkg.JsLocalDB{InvoiceFile: invoiceDB}
-	data, err := existData.Invoices()
-	if err != nil {
-		fmt.Println("Error fetching invoice data:", err)
-		return
-	}
-
-	var invoiceData []pkg.Invoice
-	if err := json.Unmarshal(data, &invoiceData); err != nil {
-		fmt.Println("Error parsing invoice data:", err)
-		return
-	}
-
-	requested := make(map[string]bool, len(invoices))
-	for _, invoiceID := range invoices {
-		requested[invoiceID] = true
-	}
-	updated := 0
-	for index := range invoiceData {
-		if !requested[invoiceData[index].InvoiceID] {
-			continue
+	for _, invoiceID := range invoiceIDs {
+		invoices, err := client.GetInvoices(context.Background(), strings.TrimSpace(invoiceID), nil)
+		if err != nil {
+			return err
 		}
-
+		if len(invoices) != 1 {
+			return fmt.Errorf("expected one invoice for ID %s, got %d", invoiceID, len(invoices))
+		}
+		invoice := invoices[0]
 		if paid {
-			invoiceData[index].IsPaid = true
+			invoice.IsPaid = true
 		} else {
-			invoiceData[index].PartialPayment += pay
-			if invoiceData[index].PartialPayment >= invoiceData[index].Amount {
-				invoiceData[index].IsPaid = true
+			invoice.PartialPayment += pay
+			if invoice.PartialPayment >= invoice.Amount {
+				invoice.IsPaid = true
 			}
 		}
-		updated++
+		if err := client.CreateInvoice(context.Background(), invoice); err != nil {
+			return fmt.Errorf("updating invoice %s: %w", invoiceID, err)
+		}
 	}
-
-	if updated != len(requested) {
-		fmt.Println("Error: one or more invoice IDs were not found")
-		return
-	}
-
-	file, err := os.Create(invoiceDB)
-	if err != nil {
-		fmt.Println("Error saving invoice data:", err)
-		return
-	}
-	defer file.Close()
-
-	encoder := json.NewEncoder(file)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(invoiceData); err != nil {
-		fmt.Println("Error saving invoice data:", err)
-		return
-	}
-	fmt.Printf("Updated %d invoice(s) successfully\n", updated)
+	fmt.Printf("Updated %d invoice(s) successfully\n", len(invoiceIDs))
+	return nil
 }

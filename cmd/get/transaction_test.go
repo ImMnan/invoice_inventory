@@ -6,10 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
-	"path/filepath"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -394,38 +393,40 @@ func TestTransactionOutputErrors(t *testing.T) {
 }
 
 func TestTransactionCommand(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Chdir(dir)
 	data, err := json.Marshal(transactionFixtures())
 	if err != nil {
 		t.Fatal(err)
 	}
-	transactionPath := filepath.Join(dir, "transactions.json")
-	if err := os.WriteFile(transactionPath, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	config := "data:\n  transactionData: " + strconv.Quote(transactionPath) + "\n"
-	config += "dataOct:\n  transactionData: " + strconv.Quote(transactionPath) + "\n"
-	if err := os.WriteFile(filepath.Join(dir, "lvsConfig.yaml"), []byte(config), 0600); err != nil {
-		t.Fatal(err)
-	}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/lvs-go/transactions/" {
+			_, _ = writer.Write([]byte(`{"hdfc":` + string(data) + `,"hdfc-od":[]}`))
+			return
+		}
+		if strings.HasPrefix(request.URL.Path, "/lvs-go/transactions/hdfc") {
+			_, _ = writer.Write(data)
+			return
+		}
+		http.NotFound(writer, request)
+	}))
+	defer server.Close()
+	t.Setenv(pkg.APIBaseURLEnv, server.URL+"/lvs-go")
 	tests := []struct {
 		args    []string
 		want    string
 		wantErr string
 	}{
-		{args: []string{"INV-2", "-l", "SALES", "-f", "ankit", "--csv", "-m", "10"}, want: "INV-1, INV-2"},
-		{args: []string{"INV-2", "-l", "sales", "-l", "co180g-srs", "--csv"}, want: "INV-1, INV-2"},
-		{args: []string{"INV-2", "-l", "sales,co180g-srs", "--csv"}, want: "INV-1, INV-2"},
+		{args: []string{"hdfc", "-l", "SALES", "-f", "ankit", "--csv", "-m", "10"}, want: "INV-1, INV-2"},
+		{args: []string{"hdfc", "-l", "sales", "-l", "co180g-srs", "--csv"}, want: "INV-1, INV-2"},
+		{args: []string{"hdfc", "-l", "sales,co180g-srs", "--csv"}, want: "INV-1, INV-2"},
 		{args: []string{"-o", "wide", "--csv"}, want: "ID,DATE,NARRATION"},
 		{args: []string{"--output", "wide"}, want: "ID"},
 		{args: []string{"-o", "invalid"}, wantErr: "unsupported output"},
 		{args: []string{"--label", "sales", "--for", "Ankit", "--show-labels", "--csv"}, want: "\"Ankit, Madhavbhai\",\"INV-1, INV-2\",\"sales, CO180G-SRS\"\n"},
 		{args: []string{"--month", "-1"}, wantErr: "month must be"},
 		{args: []string{"--month", "14"}, wantErr: "month must be"},
-		{args: []string{"--month", "1"}, wantErr: "transactionData is not configured"},
-		{args: []string{"INV-1", "INV-2"}, wantErr: "accepts at most 1 arg"},
+		{args: []string{"-o", "invalid"}, wantErr: "unsupported output"},
+		{args: []string{"hdfc", "nov2026"}, want: "sale"},
+		{args: []string{"one", "two", "three"}, wantErr: "accepts at most 2 arg"},
 	}
 	for _, tt := range tests {
 		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
@@ -449,16 +450,8 @@ func TestTransactionCommand(t *testing.T) {
 			}
 		})
 	}
-	if err := os.WriteFile(transactionPath, []byte("{invalid"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv(pkg.APIBaseURLEnv, "://bad-url")
 	if err := printTransactions(io.Discard, transactionOptions{}); err == nil {
-		t.Fatal("invalid JSON should return an error")
-	}
-	if err := os.Remove(transactionPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := printTransactions(io.Discard, transactionOptions{}); err == nil {
-		t.Fatal("missing transaction file should return an error")
+		t.Fatal("invalid API URL should return an error")
 	}
 }
