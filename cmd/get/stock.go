@@ -58,19 +58,13 @@ func init() {
 }
 
 func printStock(output io.Writer, products []pkg.StockProduct, asCSV, wide bool) error {
-	attributeNames := make(map[string]struct{})
+	var attributeSets []map[string]interface{}
 	for _, product := range products {
 		for _, variant := range product.Variants {
-			for name := range variant.Attributes {
-				attributeNames[name] = struct{}{}
-			}
+			attributeSets = append(attributeSets, variant.Attributes)
 		}
 	}
-	attributes := make([]string, 0, len(attributeNames))
-	for name := range attributeNames {
-		attributes = append(attributes, name)
-	}
-	sort.Strings(attributes)
+	attributes := attributeColumns(attributeSets...)
 
 	header := []string{"PRODUCT_ID"}
 	if wide {
@@ -90,14 +84,7 @@ func printStock(output io.Writer, products []pkg.StockProduct, asCSV, wide bool)
 			if wide {
 				row = append(row, variant.SKU)
 			}
-			for _, name := range attributes {
-				value, exists := variant.Attributes[name]
-				if exists {
-					row = append(row, fmt.Sprint(value))
-				} else {
-					row = append(row, "")
-				}
-			}
+			row = append(row, attributeValues(variant.Attributes, attributes)...)
 			row = append(row, string(variant.Quantity.Value), variant.Quantity.CanonicalUnit)
 			if wide {
 				row = append(row, variant.Location, variant.Pricing.Currency,
@@ -113,6 +100,7 @@ func printStock(output io.Writer, products []pkg.StockProduct, asCSV, wide bool)
 		}
 		return nil
 	}
+
 	writer := tabwriter.NewWriter(output, 0, 0, 2, ' ', 0)
 	for _, row := range rows {
 		if _, err := fmt.Fprintln(writer, strings.Join(row, "\t")); err != nil {
@@ -123,4 +111,31 @@ func printStock(output io.Writer, products []pkg.StockProduct, asCSV, wide bool)
 		return fmt.Errorf("writing stock table: %w", err)
 	}
 	return nil
+}
+
+func attributeColumns(attributeSets ...map[string]interface{}) []string {
+	names := make(map[string]struct{})
+	for _, attributes := range attributeSets {
+		for name := range attributes {
+			names[name] = struct{}{}
+		}
+	}
+	columns := make([]string, 0, len(names))
+	for name := range names {
+		columns = append(columns, name)
+	}
+	sort.Strings(columns)
+	return columns
+}
+
+func attributeValues(attributes map[string]interface{}, columns []string) []string {
+	values := make([]string, 0, len(columns))
+	for _, name := range columns {
+		if value, exists := attributes[name]; exists {
+			values = append(values, fmt.Sprint(value))
+		} else {
+			values = append(values, "")
+		}
+	}
+	return values
 }

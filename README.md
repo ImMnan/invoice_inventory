@@ -32,6 +32,7 @@ lvs get stock --csv
 lvs get in
 lvs get in STK-2026-000123
 lvs get in CO180G-RG --color black
+lvs get in CO180G-RG -o wide
 lvs get out
 lvs get out CO180G-RG --size m
 
@@ -51,10 +52,10 @@ lvs get transactions hdfc nov2026 --label fuel --for Ankit
 ```
 
 `in`/`out` also accept the `purchase`/`purchases` and `sale`/`sales` aliases.
-Stock output includes one column per attribute by default. `-o wide` adds SKU,
-location, currency, cost, and price; this also applies to CSV output. Stock and
-movement variants can be filtered with `color`, `size`, `length`, `width`, and
-`weight`. Customer filters include `name`, `address`, `rating`,
+Stock, IN, and OUT output includes headings and one column per attribute by
+default. `-o wide` adds SKU and resource-specific details; this also applies to
+CSV output. Stock and movement variants can be filtered with `color`, `size`,
+`length`, `width`, and `weight`. Customer filters include `name`, `address`, `rating`,
 and `origin`. Invoice filters include `for`, `sales`, `purchase`, `isPaid`,
 and `product_id`.
 
