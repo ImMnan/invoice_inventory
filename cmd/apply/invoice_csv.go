@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -158,7 +157,6 @@ func parseInvoiceCSV(input io.Reader) ([]invoiceCSVRow, bool, error) {
 func buildInvoicesFromCSV(ctx context.Context, client *pkg.APIClient, rows []invoiceCSVRow) ([]pkg.Invoice, error) {
 	type groupedInvoice struct {
 		invoice pkg.Invoice
-		gstRate int
 	}
 	groups := make(map[string]*groupedInvoice)
 	orderedIDs := make([]string, 0)
@@ -185,7 +183,6 @@ func buildInvoicesFromCSV(ctx context.Context, client *pkg.APIClient, rows []inv
 					Type: typeName, InvoiceID: row.invoiceID, For: party,
 					Date: date, IsPaid: false,
 				},
-				gstRate: row.gst,
 			}
 			groups[row.invoiceID] = group
 			orderedIDs = append(orderedIDs, row.invoiceID)
@@ -227,7 +224,8 @@ func buildInvoicesFromCSV(ctx context.Context, client *pkg.APIClient, rows []inv
 					Price:    jsonNumber(row.price),
 					Total:    jsonNumber(total),
 				},
-				GST: row.gst,
+				GST:       row.gst,
+				TaxAmount: total * row.gst / 100,
 			})
 			group.invoice.Amount += total
 		}
@@ -235,7 +233,6 @@ func buildInvoicesFromCSV(ctx context.Context, client *pkg.APIClient, rows []inv
 	invoices := make([]pkg.Invoice, 0, len(orderedIDs))
 	for _, id := range orderedIDs {
 		group := groups[id]
-		group.invoice.TaxAmount = group.invoice.Amount * group.gstRate / 100
 		invoices = append(invoices, group.invoice)
 	}
 	return invoices, nil
@@ -245,20 +242,21 @@ func resolveInvoiceParty(ctx context.Context, client *pkg.APIClient, key string,
 	if party, ok := cache[key]; ok {
 		return party, nil
 	}
-	customers, err := client.GetCustomers(ctx, key, nil)
+	customers, err := client.GetCustomers(ctx, "", nil)
 	if err != nil {
 		return pkg.InvoiceParty{}, err
 	}
-	if len(customers) == 0 {
-		customers, err = client.GetCustomers(ctx, "", url.Values{"name": {key}})
-		if err != nil {
-			return pkg.InvoiceParty{}, err
+	var matches []pkg.Customers
+	for _, customer := range customers {
+		if strings.EqualFold(strings.TrimSpace(customer.CustomerID), strings.TrimSpace(key)) ||
+			strings.EqualFold(strings.TrimSpace(customer.DisplayName()), strings.TrimSpace(key)) {
+			matches = append(matches, customer)
 		}
 	}
-	if len(customers) != 1 {
-		return pkg.InvoiceParty{}, fmt.Errorf("customer %q resolved to %d records; expected exactly one", key, len(customers))
+	if len(matches) != 1 {
+		return pkg.InvoiceParty{}, fmt.Errorf("customer %q resolved to %d records; expected exactly one", key, len(matches))
 	}
-	customer := customers[0]
+	customer := matches[0]
 	party := pkg.InvoiceParty{
 		ID: customer.CustomerID, Name: customer.DisplayName(), Address: customer.Address,
 		Rating: customer.Rating, GST: customer.GST, Contact: customer.Phone,

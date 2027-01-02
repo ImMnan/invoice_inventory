@@ -10,7 +10,6 @@ type Invoice struct {
 	IsPaid         bool          `json:"isPaid"`
 	Items          []InvoiceLine `json:"items"`
 	Amount         int           `json:"amount"`
-	TaxAmount      int           `json:"tax_amount"`
 	PartialPayment int           `json:"partial_payment"`
 }
 
@@ -33,6 +32,7 @@ type InvoiceLine struct {
 	Quantity   Quantity               `json:"quantity"`
 	Pricing    InvoicePricing         `json:"pricing,omitempty"`
 	GST        int                    `json:"gst,omitempty"`
+	TaxAmount  int                    `json:"tax_amount"`
 }
 
 type InvoicePricing struct {

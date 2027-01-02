@@ -2,6 +2,7 @@ package apply
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -21,10 +22,11 @@ func TestApplyInvoiceCSVPostsResolvedVariantInvoice(t *testing.T) {
 		t.Fatal(err)
 	}
 	var posted pkg.Invoice
+	var postedPayload json.RawMessage
 	postCount := 0
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		switch request.Method + " " + request.URL.Path {
-		case "GET /lvs-go/customers/SK-OFFICE":
+		case "GET /lvs-go/customers/":
 			_, _ = writer.Write([]byte(`[{"customer_id":"SK-OFFICE","name":"Office","address":"Bilimora"}]`))
 		case "GET /lvs-go/stock/TEE":
 			if request.URL.Query().Get("color") != "" {
@@ -33,7 +35,7 @@ func TestApplyInvoiceCSVPostsResolvedVariantInvoice(t *testing.T) {
 			_, _ = writer.Write([]byte(`[{"product_id":"TEE","variants":[{"sku":"TEE-BLACK-M","attributes":{"color":"black","size":"m"},"quantity":{"value":"10","canonical_unit":"piece"},"pricing":{"currency":"INR","price":150,"cost":100}}]}]`))
 		case "POST /lvs-go/invoices/INV-1":
 			postCount++
-			if err := json.NewDecoder(request.Body).Decode(&posted); err != nil {
+			if err := json.NewDecoder(request.Body).Decode(&postedPayload); err != nil {
 				t.Error(err)
 				http.Error(writer, err.Error(), http.StatusBadRequest)
 				return
@@ -59,14 +61,32 @@ func TestApplyInvoiceCSVPostsResolvedVariantInvoice(t *testing.T) {
 	if err != nil || !handled {
 		t.Fatalf("apply = %q, handled=%v, err=%v", output.String(), handled, err)
 	}
+	if err := json.Unmarshal(postedPayload, &posted); err != nil {
+		t.Fatal(err)
+	}
 	if postCount != 1 || posted.InvoiceID != "INV-1" || posted.Type != "Sales_Invoice" ||
 		posted.For.ID != "SK-OFFICE" || len(posted.Items) != 1 {
 		t.Fatalf("unexpected posted invoice: %+v", posted)
 	}
 	item := posted.Items[0]
 	if item.SKU != "TEE-BLACK-M" || item.Quantity.Value != "2" ||
-		item.Attributes["print"] != "Floral" || item.Pricing.Total != "600" {
+		item.Attributes["print"] != "Floral" || item.Pricing.Total != "600" || item.TaxAmount != 30 {
 		t.Fatalf("unexpected invoice item: %+v", item)
+	}
+	var payloadFields map[string]json.RawMessage
+	if err := json.Unmarshal(postedPayload, &payloadFields); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := payloadFields["tax_amount"]; exists {
+		t.Fatal("invoice payload should not contain a top-level tax_amount")
+	}
+	var itemFields []map[string]json.RawMessage
+	if err := json.Unmarshal(payloadFields["items"], &itemFields); err != nil {
+		t.Fatal(err)
+	}
+	var taxAmount int
+	if err := json.Unmarshal(itemFields[0]["tax_amount"], &taxAmount); err != nil || taxAmount != 30 {
+		t.Fatalf("item tax_amount = %d, err=%v; want 30", taxAmount, err)
 	}
 }
 
@@ -77,7 +97,7 @@ func TestInvoiceCSVRejectsAmbiguousVariantInsteadOfGuessing(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path == "/lvs-go/customers/SK-OFFICE" {
+		if request.URL.Path == "/lvs-go/customers/" {
 			_, _ = writer.Write([]byte(`[{"customer_id":"SK-OFFICE","name":"Office"}]`))
 			return
 		}
@@ -92,5 +112,27 @@ func TestInvoiceCSVRejectsAmbiguousVariantInsteadOfGuessing(t *testing.T) {
 	handled, err := applyInvoiceCSVAPI(&bytes.Buffer{}, csvPath, false, false)
 	if !handled || err == nil || !strings.Contains(err.Error(), "multiple SKUs") {
 		t.Fatalf("expected ambiguous SKU error, handled=%v err=%v", handled, err)
+	}
+}
+
+func TestResolveInvoicePartyMatchesNameFromCustomerCollection(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodGet || request.URL.Path != "/lvs-go/customers/" || request.URL.RawQuery != "" {
+			t.Errorf("unexpected customer request: %s %s?%s", request.Method, request.URL.Path, request.URL.RawQuery)
+		}
+		_, _ = writer.Write([]byte(`[{"customer_id":"SK21-002","name":"GJ_21","address":"Bilimora","contact":"8000302065"}]`))
+	}))
+	defer server.Close()
+	client, err := pkg.NewAPIClient(server.URL+"/lvs-go", server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	party, err := resolveInvoiceParty(context.Background(), client, "gj_21", make(map[string]pkg.InvoiceParty))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if party.ID != "SK21-002" || party.Name != "GJ_21" || party.Address != "Bilimora" || party.Contact != "8000302065" {
+		t.Fatalf("unexpected resolved party: %+v", party)
 	}
 }
